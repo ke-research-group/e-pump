@@ -23,6 +23,7 @@ public sealed class PumpRecorder
         PumpSession session, string saveDir, string experimentSerial, int run, string appVersion, FaultGeometry geometry)
     {
         DateTime startLocal = DateTime.Now;
+        SafetyProfile profile = session.Profile;
         var manifest = new RecordingManifest
         {
             ExperimentSerial = NamingState.Pad(experimentSerial),
@@ -37,12 +38,14 @@ public sealed class PumpRecorder
             AppVersion = appVersion,
             FaultType = geometry.Type.ToLabel(),
             FaultThicknessM = geometry.EffectiveThicknessM,
+            PressureCapPsi = profile.UpperLimitPsi,
+            MaxTargetPsi = profile.MaxTargetPsi,
         };
 
         var recorder = new PumpRecorder(session, new RecordingSpool(saveDir, manifest));
         recorder.Spool.AppendEvent(new PumpEvent(manifest.StartTimeUnix, EventKinds.Connected, session.ConnectionSummary));
         recorder.Spool.AppendEvent(new PumpEvent(manifest.StartTimeUnix, EventKinds.RecordStart,
-            $"Recording T{manifest.ExperimentSerial} run {run}; PRESS {session.PressureSetPointPsi:F0} psi, max flow {session.FlowLimit} mL/min, HI PR {PumpConfig.UpperLimitPsi:F0} psi, {geometry.Type.ToLabel()} {geometry.EffectiveThicknessM * 100:0} cm"));
+            $"Recording T{manifest.ExperimentSerial} run {run}; PRESS {session.PressureSetPointPsi:F0} psi, max flow {session.FlowLimit} mL/min, HI PR {profile.UpperLimitPsi:F0} psi, {geometry.Type.ToLabel()} {geometry.EffectiveThicknessM * 100:0} cm"));
 
         session.SampleReceived += recorder.Spool.Append;
         session.EventLogged += recorder.Spool.AppendEvent;

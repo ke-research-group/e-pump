@@ -89,20 +89,32 @@ internal static class SelfTestCommand
 
     private static void TestSafetyRules()
     {
-        Check("HI PR is pinned at the cap", PumpConfig.UpperLimitPsi == PumpConfig.PressureCapPsi && PumpConfig.PressureCapPsi == 2800);
-        Check("target above the cap is refused", Throws<ArgumentOutOfRangeException>(() => SafetyMonitor.ValidateTarget(2801)));
-        Check("zero target is refused", Throws<ArgumentOutOfRangeException>(() => SafetyMonitor.ValidateTarget(0)));
-        Check("target at the cap is accepted", SafetyMonitor.ValidateTarget(2800) == 2800);
+        SafetyProfile one = SafetyProfile.OneD, two = SafetyProfile.TwoD;
+        Check("1D: HI PR 2800, target up to 2800, default 1000",
+            one is { UpperLimitPsi: 2800, MaxTargetPsi: 2800, DefaultTargetPsi: 1000, Geometry: FaultType.OneD });
+        Check("2D: HI PR 3000, target up to 4500, default 4000",
+            two is { UpperLimitPsi: 3000, MaxTargetPsi: 4500, DefaultTargetPsi: 4000, Geometry: FaultType.TwoD });
+        Check("the profile follows the geometry", SafetyProfile.For(FaultType.OneD) == one && SafetyProfile.For(FaultType.TwoD) == two);
 
-        var m = new SafetyMonitor();
+        Check("1D: a target above 2800 is refused", Throws<ArgumentOutOfRangeException>(() => SafetyMonitor.ValidateTarget(2801, one)));
+        Check("1D: a target at 2800 is accepted", SafetyMonitor.ValidateTarget(2800, one) == 2800);
+        Check("2D: a target above HI PR is accepted", SafetyMonitor.ValidateTarget(4000, two) == 4000);
+        Check("2D: a target above 4500 is refused", Throws<ArgumentOutOfRangeException>(() => SafetyMonitor.ValidateTarget(4501, two)));
+        Check("zero target is refused", Throws<ArgumentOutOfRangeException>(() => SafetyMonitor.ValidateTarget(0, two)));
+
+        var m = new SafetyMonitor(one);
         Check("holding the target is OK", !m.Evaluate(Sample(1, 2000, 5)).Tripped);
         Check("throttled flow is normal in constant-pressure mode", !m.Evaluate(Sample(2, 2000, 0.3)).Tripped);
-        Check("just below the cap is OK", !m.Evaluate(Sample(3, 2799, 1)).Tripped);
-        Check("pressure at the cap trips", m.Evaluate(Sample(4, 2800, 1)).Reason == TripReason.OverPressure);
-        Check("pressure above the cap trips", m.Evaluate(Sample(5, 2900, 1)).Reason == TripReason.OverPressure);
+        Check("1D: just below 2800 is OK", !m.Evaluate(Sample(3, 2799, 1)).Tripped);
+        Check("1D: pressure at 2800 trips", m.Evaluate(Sample(4, 2800, 1)).Reason == TripReason.OverPressure);
+        Check("1D: pressure above 2800 trips", m.Evaluate(Sample(5, 2900, 1)).Reason == TripReason.OverPressure);
         Check("high pressure while stopped does not trip", !m.Evaluate(Sample(6, 2900, 0, running: false)).Tripped);
 
-        m = new SafetyMonitor();
+        m = new SafetyMonitor(two);
+        Check("2D: 2900 psi is OK", !m.Evaluate(Sample(7, 2900, 5)).Tripped);
+        Check("2D: pressure at 3000 trips, whatever the target", m.Evaluate(Sample(8, 3000, 5)).Reason == TripReason.OverPressure);
+
+        m = new SafetyMonitor(one);
         var fault = new PumpFaults(false, true, false);
         Check("a pump fault is reported", m.Evaluate(Sample(1, 0, 0, running: false, faults: fault)).Reason == TripReason.PumpFault);
         Check("... once, not on every poll", !m.Evaluate(Sample(2, 0, 0, running: false, faults: fault)).Tripped);
@@ -280,7 +292,11 @@ internal static class SelfTestCommand
             Check("settings round-trip", back.Port == "COM7" && back.FlowMlMin == 2.5 && back.TargetPressurePsi == 2500);
 
             File.WriteAllText(path, File.ReadAllText(path).Replace("2500", "9000"));
-            Check("an edited target above the cap is not trusted", UserSettings.Load(path).TargetPressurePsi == PumpConfig.DefaultTargetPressurePsi);
+            Check("an edited target above the 1D maximum is not trusted",
+                UserSettings.Load(path).TargetPressurePsi == SafetyProfile.OneD.DefaultTargetPsi);
+
+            new UserSettings { FaultType = "2D" }.Save(path);
+            Check("2D is never carried over to the next launch", UserSettings.Load(path).FaultType == "1D");
         }
         finally
         {
@@ -296,16 +312,17 @@ internal static class SelfTestCommand
         var events = new List<PumpEvent>();
         var trips = new List<SafetyVerdict>();
 
-        await using (PumpSession session = await PumpSession.ConnectAsync(sim))
+        SafetyProfile one = SafetyProfile.OneD, two = SafetyProfile.TwoD;
+        await using (PumpSession session = await PumpSession.ConnectAsync(sim, one))
         {
             session.EventLogged += e => { lock (events) events.Add(e); };
             session.SafetyTripped += v => { lock (trips) trips.Add(v); };
 
-            Check("connect pins HI PR at the cap", sim.UpperLimit == PumpConfig.UpperLimitPsi);
+            Check("connect pins HI PR at the 1D limit", sim.UpperLimit == one.UpperLimitPsi && session.Profile == one);
             Check("connect reads the pump's target and flow resolution",
                 session.PressureSetPointPsi == sim.PressureSetPoint && session.Info.FlowDecimals == 3 && session.Info.MaxFlow == 12);
 
-            Check("a target above the cap is refused",
+            Check("1D: a target above 2800 is refused",
                 await ThrowsAsync<ArgumentOutOfRangeException>(() => session.StartPumpAsync(3000, 5)));
             Check("a max flow above the pump's maximum is refused",
                 await ThrowsAsync<ArgumentOutOfRangeException>(() => session.StartPumpAsync(2000, 20)));
@@ -334,20 +351,43 @@ internal static class SelfTestCommand
 
             // Someone raises HI PR on the keypad: it must be put back.
             sim.Exchange("UP09000", TimeSpan.FromSeconds(1));
-            await WaitFor(() => sim.UpperLimit == PumpConfig.UpperLimitPsi, 5);
-            Check("HI PR raised on the keypad is restored", sim.UpperLimit == PumpConfig.UpperLimitPsi);
+            await WaitFor(() => sim.UpperLimit == one.UpperLimitPsi, 5);
+            Check("HI PR raised on the keypad is restored", sim.UpperLimit == one.UpperLimitPsi);
 
-            // Someone raises PRESS past the cap on the keypad: the pressure climbs through 2800.
+            Check("the geometry cannot change while the pump runs",
+                await ThrowsAsync<InvalidOperationException>(() => session.SetProfileAsync(two)) && sim.UpperLimit == one.UpperLimitPsi);
+
+            // Someone raises PRESS past the limit on the keypad: the pressure climbs through 2800.
             sim.Exchange("PS05000", TimeSpan.FromSeconds(1));
             await WaitFor(() => !sim.Running, 8);
-            Check("pressure at the cap stops the pump", !sim.Running);
+            Check("1D: pressure at 2800 stops the pump", !sim.Running);
             await WaitFor(() => trips.Count > 0, 3);
             Check("the stop is reported", trips.Count > 0);
-            Check("pressure never far beyond the cap", sim.Pressure < PumpConfig.PressureCapPsi * 1.1);
+            Check("1D: pressure never far beyond 2800", sim.Pressure < one.UpperLimitPsi * 1.1);
 
             sim.ResistancePsiPerMlMin = 300;
             await session.ClearFaultsAsync();
-            await WaitFor(() => session.LatestSample is { Faults.Any: false }, 3);
+            await WaitFor(() => session.LatestSample is { Faults.Any: false, Running: false }, 3);
+
+            // 2D: HI PR 3000, and the default target 4000 is above it on purpose.
+            await session.SetProfileAsync(two);
+            Check("2D pins HI PR at 3000", sim.UpperLimit == two.UpperLimitPsi && session.Profile == two);
+            Check("2D: a target above 4500 is refused", await ThrowsAsync<ArgumentOutOfRangeException>(() => session.StartPumpAsync(4600, 5)));
+            int tripsBefore = trips.Count;
+            await session.StartPumpAsync(two.DefaultTargetPsi, 5.0);
+            Check("2D: the 4000 psi target is written and the pump runs", sim.PressureSetPoint == 4000 && sim.Running);
+            sim.ResistancePsiPerMlMin = 1200;           // heads for 4000 psi, past HI PR
+            await WaitFor(() => !sim.Running, 10);
+            Check("2D: the pump is stopped at 3000, before the target", !sim.Running);
+            await WaitFor(() => trips.Count > tripsBefore, 3);
+            Check("2D: the stop is reported", trips.Count > tripsBefore);
+            Check("2D: pressure never far beyond 3000", sim.Pressure < two.UpperLimitPsi * 1.1);
+
+            sim.ResistancePsiPerMlMin = 300;
+            await session.ClearFaultsAsync();
+            await WaitFor(() => session.LatestSample is { Faults.Any: false, Running: false }, 3);
+            await session.SetProfileAsync(one);
+            Check("back to 1D re-pins HI PR at 2800", sim.UpperLimit == one.UpperLimitPsi && session.Profile == one);
 
             // Pull the cable.
             bool lost = false;
@@ -367,6 +407,7 @@ internal static class SelfTestCommand
                 && events.Any(e => e.Kind is EventKinds.SafetyOverPressure or EventKinds.PumpFault));
             Check("the keypad change is in the event log", events.Any(e => e.Kind == EventKinds.LimitRestored));
             Check("the target change is in the event log", events.Any(e => e.Kind == EventKinds.TargetSet));
+            Check("the geometry changes are in the event log", events.Count(e => e.Kind == EventKinds.ProfileSet) == 2);
         }
     }
 

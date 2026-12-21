@@ -17,11 +17,11 @@ public sealed class UserSettings
     /// <summary>FI: the most the pump may deliver while holding the target.</summary>
     public double FlowMlMin { get; set; } = PumpConfig.DefaultMaxFlowMlMin;
 
-    /// <summary>PS: the target pressure. Never above the cap, whatever the file says.</summary>
-    public double TargetPressurePsi { get; set; } = PumpConfig.DefaultTargetPressurePsi;
+    /// <summary>PS: the 1D target pressure. Never above the 1D maximum, whatever the file says. 2D always starts from its own default.</summary>
+    public double TargetPressurePsi { get; set; } = SafetyProfile.OneD.DefaultTargetPsi;
     public bool LockKeypad { get; set; } = true;
 
-    /// <summary>"1D" or "2D".</summary>
+    /// <summary>Always "1D" after loading: 2D raises the pressure limits, so it is never carried over from a previous launch.</summary>
     public string FaultType { get; set; } = "1D";
 
     public double FaultThicknessM { get; set; } = 0.10;
@@ -40,10 +40,10 @@ public sealed class UserSettings
             s = new UserSettings();   // a corrupt file must not stop the app from starting
         }
 
-        if (!(s.TargetPressurePsi > 0 && s.TargetPressurePsi <= PumpConfig.PressureCapPsi))
-            s.TargetPressurePsi = PumpConfig.DefaultTargetPressurePsi;
+        if (!(s.TargetPressurePsi > 0 && s.TargetPressurePsi <= SafetyProfile.OneD.MaxTargetPsi))
+            s.TargetPressurePsi = SafetyProfile.OneD.DefaultTargetPsi;
         if (!(s.FlowMlMin > 0)) s.FlowMlMin = PumpConfig.DefaultMaxFlowMlMin;
-        if (s.FaultType is not ("1D" or "2D")) s.FaultType = "1D";
+        s.FaultType = "1D";
         return s;
     }
 

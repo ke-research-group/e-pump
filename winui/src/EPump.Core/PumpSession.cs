@@ -12,6 +12,7 @@ public static class EventKinds
     public const string TargetSet = "target_set";
     public const string MaxFlowSet = "max_flow_set";
     public const string LimitRestored = "limit_restored";
+    public const string ProfileSet = "profile_set";
     public const string FaultsCleared = "faults_cleared";
     public const string SafetyOverPressure = "safety_stop_overpressure";
     public const string PumpFault = "pump_fault";
@@ -33,8 +34,9 @@ public static class UnixTime
 /// The pump runs in its constant-pressure mode. The operator sets the target pressure (PS,
 /// front panel PRESS) and the maximum flow (FI); the pump varies its flow, up to that maximum,
 /// to hold the target. The upper pressure limit (UP, front panel HI PR) is not the operator's:
-/// it is pinned at <see cref="PumpConfig.UpperLimitPsi"/> on connect, checked on every poll, and
-/// put back if anyone raises it from the keypad.
+/// it comes from the <see cref="SafetyProfile"/> of the selected fault geometry, is pinned on
+/// connect and before every run, checked on every poll, and put back if anyone raises it from
+/// the keypad.
 ///
 /// Polling starts on connect and runs for as long as the session lives; the software safety
 /// check only exists while it runs. Events are raised on the poll loop's thread.
@@ -42,7 +44,7 @@ public static class UnixTime
 public sealed class PumpSession : IAsyncDisposable
 {
     private readonly PumpClient _client;
-    private readonly SafetyMonitor _safety = new();
+    private readonly SafetyMonitor _safety;
     private readonly object _safetyGate = new();
     private readonly CancellationTokenSource _cts = new();
     private Task _pollLoop = Task.CompletedTask;
@@ -52,7 +54,14 @@ public sealed class PumpSession : IAsyncDisposable
     private bool _leak;
     private bool _lastRunning;
 
-    private PumpSession(PumpClient client) => _client = client;
+    private PumpSession(PumpClient client, SafetyProfile profile)
+    {
+        _client = client;
+        _safety = new SafetyMonitor(profile);
+    }
+
+    /// <summary>The pressure rules in force, from the selected fault geometry.</summary>
+    public SafetyProfile Profile { get { lock (_safetyGate) return _safety.Profile; } }
 
     public PumpInfo Info => _client.Info!;
 
@@ -79,14 +88,14 @@ public sealed class PumpSession : IAsyncDisposable
     public event Action<bool, string>? LinkStateChanged;
 
     /// <summary>
-    /// Identify the pump, pin HI PR at the cap, read its current target and maximum flow, and
-    /// start polling. Throws, and leaves nothing open, if the pump does not answer or will not
-    /// take the limit. The target pressure itself is only written by Run and Apply.
+    /// Identify the pump, pin HI PR to the profile's limit, read its current target and maximum
+    /// flow, and start polling. Throws, and leaves nothing open, if the pump does not answer or
+    /// will not take the limit. The target pressure itself is only written by Run and Apply.
     /// </summary>
-    public static async Task<PumpSession> ConnectAsync(IPumpTransport transport, CancellationToken ct = default)
+    public static async Task<PumpSession> ConnectAsync(IPumpTransport transport, SafetyProfile profile, CancellationToken ct = default)
     {
         var client = new PumpClient(transport);
-        var session = new PumpSession(client);
+        var session = new PumpSession(client, profile);
         try
         {
             PumpInfo info = await client.IdentifyAsync(ct).ConfigureAwait(false);
@@ -101,7 +110,7 @@ public sealed class PumpSession : IAsyncDisposable
             // caller to log rather than raised here.
             session.ConnectionSummary =
                 $"{info.Identity} on {client.PortName}: max {info.MaxFlow} mL/min, {info.MaxPressurePsi:F0} psi, units {info.Units}; "
-                + $"HI PR pinned at {PumpConfig.UpperLimitPsi:F0} psi, PRESS {session.PressureSetPointPsi:F0} psi"
+                + $"{profile.Label}: HI PR pinned at {profile.UpperLimitPsi:F0} psi, PRESS {session.PressureSetPointPsi:F0} psi"
                 + (status.Running ? " (already running)" : string.Empty);
 
             session._pollLoop = Task.Run(() => session.PollLoopAsync(session._cts.Token));
@@ -122,7 +131,8 @@ public sealed class PumpSession : IAsyncDisposable
     /// </summary>
     public async Task StartPumpAsync(double targetPsi, double maxFlow, CancellationToken ct = default)
     {
-        SafetyMonitor.ValidateTarget(targetPsi);
+        SafetyProfile profile = Profile;
+        SafetyMonitor.ValidateTarget(targetPsi, profile);
         ValidateFlow(maxFlow);
 
         PumpFaults faults = await _client.ReadFaultsAsync(ct).ConfigureAwait(false);
@@ -135,7 +145,7 @@ public sealed class PumpSession : IAsyncDisposable
 
         await _client.RunAsync(ct).ConfigureAwait(false);
         Log(EventKinds.PumpRun,
-            $"Run: target {PressureSetPointPsi:F0} psi, max flow {FlowLimit} mL/min, HI PR {PumpConfig.UpperLimitPsi:F0} psi");
+            $"Run ({profile.Label}): target {PressureSetPointPsi:F0} psi, max flow {FlowLimit} mL/min, HI PR {profile.UpperLimitPsi:F0} psi");
     }
 
     /// <summary>Send Stop. Deliberately not cancellable: a stop that is abandoned half-way is worse than one that is slow.</summary>
@@ -148,7 +158,7 @@ public sealed class PumpSession : IAsyncDisposable
     /// <summary>Change the target pressure, running or not.</summary>
     public async Task SetTargetPressureAsync(double targetPsi, CancellationToken ct = default)
     {
-        SafetyMonitor.ValidateTarget(targetPsi);
+        SafetyMonitor.ValidateTarget(targetPsi, Profile);
         await ApplyTargetAsync(targetPsi, ct).ConfigureAwait(false);
         Log(EventKinds.TargetSet, $"Target pressure set to {PressureSetPointPsi:F0} psi");
     }
@@ -159,6 +169,32 @@ public sealed class PumpSession : IAsyncDisposable
         ValidateFlow(maxFlow);
         await ApplyMaxFlowAsync(maxFlow, ct).ConfigureAwait(false);
         Log(EventKinds.MaxFlowSet, $"Max flow set to {FlowLimit} mL/min");
+    }
+
+    /// <summary>
+    /// Switch to another fault geometry's pressure rules and pin the pump's HI PR to match.
+    /// Refused while the pump runs: the stop limit never moves under a running pump. If the pump
+    /// will not take the new limit, the previous rules stay in force (and the poll loop puts a
+    /// raised limit back).
+    /// </summary>
+    public async Task SetProfileAsync(SafetyProfile profile, CancellationToken ct = default)
+    {
+        if (LatestSample is { Running: true })
+            throw new InvalidOperationException("Stop the pump before changing the fault geometry.");
+
+        SafetyProfile previous = Profile;
+        lock (_safetyGate) _safety.Profile = profile;
+        try
+        {
+            await PinUpperLimitAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_safetyGate) _safety.Profile = previous;
+            throw;
+        }
+        Log(EventKinds.ProfileSet,
+            $"{profile.Label}: HI PR pinned at {profile.UpperLimitPsi:F0} psi, target up to {profile.MaxTargetPsi:F0} psi");
     }
 
     public async Task ClearFaultsAsync(CancellationToken ct = default)
@@ -178,13 +214,14 @@ public sealed class PumpSession : IAsyncDisposable
     /// <summary>psi round-trips exactly; bar and MPa lose up to one count of the pump's resolution.</summary>
     private double PressureTolerance => Info.Units == PressureUnit.Psi ? 1 : 16;
 
-    /// <summary>Write UP and read it back. If the pump will not hold the cap, the protection this application relies on is missing, so this throws.</summary>
+    /// <summary>Write UP and read it back. If the pump will not hold the profile's limit, the protection this application relies on is missing, so this throws.</summary>
     private async Task PinUpperLimitAsync(CancellationToken ct)
     {
-        await _client.SetUpperLimitAsync(PumpConfig.UpperLimitPsi, ct).ConfigureAwait(false);
+        double limit = Profile.UpperLimitPsi;
+        await _client.SetUpperLimitAsync(limit, ct).ConfigureAwait(false);
         double up = await _client.ReadUpperLimitAsync(ct).ConfigureAwait(false);
-        if (up > PumpConfig.UpperLimitPsi + 0.5 || up < PumpConfig.UpperLimitPsi - PressureTolerance)
-            throw new InvalidOperationException($"The pump holds HI PR at {up:F0} psi after being sent {PumpConfig.UpperLimitPsi:F0} psi.");
+        if (up > limit + 0.5 || up < limit - PressureTolerance)
+            throw new InvalidOperationException($"The pump holds HI PR at {up:F0} psi after being sent {limit:F0} psi.");
     }
 
     private async Task ApplyTargetAsync(double targetPsi, CancellationToken ct)
@@ -306,13 +343,14 @@ public sealed class PumpSession : IAsyncDisposable
     /// <summary>HI PR raised from the front panel: put it back. Lowering it is left alone, since that is only safer.</summary>
     private async Task EnforceLimitAsync(PumpSample sample, CancellationToken ct)
     {
-        if (sample.PressureLimitPsi <= PumpConfig.UpperLimitPsi + 0.5) return;
+        double limit = Profile.UpperLimitPsi;
+        if (sample.PressureLimitPsi <= limit + 0.5) return;
 
         try
         {
-            await _client.SetUpperLimitAsync(PumpConfig.UpperLimitPsi, ct).ConfigureAwait(false);
+            await _client.SetUpperLimitAsync(limit, ct).ConfigureAwait(false);
             Log(EventKinds.LimitRestored,
-                $"HI PR was {sample.PressureLimitPsi:F0} psi (changed on the keypad?); restored to {PumpConfig.UpperLimitPsi:F0} psi");
+                $"HI PR was {sample.PressureLimitPsi:F0} psi (changed on the keypad?); restored to {limit:F0} psi");
         }
         catch (Exception e) when (e is TimeoutException or PumpProtocolException or IOException or InvalidOperationException)
         {

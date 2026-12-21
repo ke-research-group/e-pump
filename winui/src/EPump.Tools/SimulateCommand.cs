@@ -30,7 +30,7 @@ internal static class SimulateCommand
         }
 
         var sim = new SimulatedPump { TimeConstantSec = 1.0 };
-        await using PumpSession session = await PumpSession.ConnectAsync(sim);
+        await using PumpSession session = await PumpSession.ConnectAsync(sim, SafetyProfile.OneD);
         Console.WriteLine(session.ConnectionSummary);
 
         session.SampleReceived += s => Console.WriteLine(

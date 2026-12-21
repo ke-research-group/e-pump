@@ -27,21 +27,25 @@ public readonly record struct SafetyVerdict(TripReason Reason, string Message)
 
 /// <summary>
 /// The software half of the pressure protection. The pump's own HI PR is the first line of
-/// defence; this is the second: a running pump at or above the cap is stopped from here too,
-/// whatever its own limit happens to be set to. Pump faults are reported once, when they appear.
+/// defence; this is the second: a running pump at or above the profile's HI PR is stopped from
+/// here too, whatever the pump's own limit happens to be set to. Pump faults are reported once,
+/// when they appear.
 ///
 /// Pure logic with no I/O, so every rule is exercised by the self-test.
 /// </summary>
-public sealed class SafetyMonitor
+public sealed class SafetyMonitor(SafetyProfile profile)
 {
     private bool _faultLatched;
 
-    /// <summary>Throws unless <paramref name="psi"/> is a usable target pressure: positive and at most the cap.</summary>
-    public static double ValidateTarget(double psi) =>
-        double.IsFinite(psi) && psi > 0 && psi <= PumpConfig.PressureCapPsi
+    /// <summary>The rules in force. Changed only while the pump is stopped (see <see cref="PumpSession.SetProfileAsync"/>).</summary>
+    public SafetyProfile Profile { get; set; } = profile;
+
+    /// <summary>Throws unless <paramref name="psi"/> is a usable target pressure for the profile: positive and at most its maximum.</summary>
+    public static double ValidateTarget(double psi, SafetyProfile profile) =>
+        double.IsFinite(psi) && psi > 0 && psi <= profile.MaxTargetPsi
             ? psi
             : throw new ArgumentOutOfRangeException(nameof(psi), psi,
-                $"The target pressure must be above 0 and at most {PumpConfig.PressureCapPsi:0} psi.");
+                $"In {profile.Label} the target pressure must be above 0 and at most {profile.MaxTargetPsi:0} psi.");
 
     public SafetyVerdict Evaluate(PumpSample s)
     {
@@ -54,10 +58,10 @@ public sealed class SafetyMonitor
         }
         _faultLatched = false;
 
-        if (s.Running && s.PressurePsi >= PumpConfig.UpperLimitPsi)
+        if (s.Running && s.PressurePsi >= Profile.UpperLimitPsi)
         {
             return new SafetyVerdict(TripReason.OverPressure,
-                $"Pressure reached {s.PressurePsi:F0} psi, at or above the {PumpConfig.UpperLimitPsi:F0} psi cap.");
+                $"Pressure reached {s.PressurePsi:F0} psi, at or above the {Profile.UpperLimitPsi:F0} psi limit for {Profile.Label}.");
         }
 
         return SafetyVerdict.Ok;

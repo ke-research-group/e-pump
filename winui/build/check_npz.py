@@ -30,7 +30,10 @@ def check(path: pathlib.Path) -> None:
             assert set(np.unique(a)) <= {0, 1}, name
 
         assert np.all(np.diff(npz["t_unix"]) > 0), "timestamps must increase"
-        assert npz["pressure_cap_psi"].shape == () and float(npz["pressure_cap_psi"]) == 2800.0
+        # The safety profile of the geometry: 1D stops at 2800 (target <= 2800), 2D at 3000 (target <= 4500).
+        profile = (float(npz["pressure_cap_psi"]), float(npz["max_target_psi"]))
+        assert profile in {(2800.0, 2800.0), (3000.0, 4500.0)}, profile
+        assert (str(npz["fault_type"]), profile[0]) in {("1D", 2800.0), ("2D", 3000.0)}, (str(npz["fault_type"]), profile)
         assert npz["event_kind"].dtype.kind == "U" and len(npz["event_kind"]) == len(npz["event_message"])
         assert str(npz["experiment_serial"]).isdigit()
 

@@ -62,8 +62,9 @@ public sealed class RecordingManifest
     /// <summary>
     /// 2 added <c>shear_stress_mpa</c> and the fault geometry. 3 is constant-pressure operation:
     /// <c>pressure_setpoint_psi</c> per sample, <c>flow_limit_ml_min</c> in place of the flow set point.
+    /// 4 records the geometry's safety profile: <c>pressure_cap_psi</c> is its HI PR, plus <c>max_target_psi</c>.
     /// </summary>
-    public int FormatVersion { get; set; } = 3;
+    public int FormatVersion { get; set; } = 4;
     public string ExperimentSerial { get; set; } = "0000";
     public int Run { get; set; }
     public double StartTimeUnix { get; set; }
@@ -76,7 +77,11 @@ public sealed class RecordingManifest
     public double MaxFlow { get; set; }
     public double MaxPressurePsi { get; set; }
     public string PressureUnitsNative { get; set; } = "psi";
-    public double PressureCapPsi { get; set; } = PumpConfig.PressureCapPsi;
+    /// <summary>The profile's HI PR: where the pump, and the software, stop the pump.</summary>
+    public double PressureCapPsi { get; set; } = SafetyProfile.OneD.UpperLimitPsi;
+
+    /// <summary>The profile's highest allowed target.</summary>
+    public double MaxTargetPsi { get; set; } = SafetyProfile.OneD.MaxTargetPsi;
     public int PollIntervalMs { get; set; } = PumpConfig.PollIntervalMs;
     public string AppVersion { get; set; } = string.Empty;
 
@@ -249,6 +254,7 @@ public static class RecordingFinalizer
                 npz.AddFloat64Scalar("max_flow_ml_min", manifest.MaxFlow);
                 npz.AddFloat64Scalar("max_pressure_psi", manifest.MaxPressurePsi);
                 npz.AddFloat64Scalar("pressure_cap_psi", manifest.PressureCapPsi);
+                npz.AddFloat64Scalar("max_target_psi", manifest.MaxTargetPsi);
                 npz.AddInt64Scalar("poll_interval_ms", manifest.PollIntervalMs);
                 npz.AddString("app_version", manifest.AppVersion);
                 npz.AddString("fault_type", manifest.FaultType);

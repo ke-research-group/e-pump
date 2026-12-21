@@ -52,6 +52,12 @@ public sealed partial class MainWindow : Window
     /// <summary>True while a command other than Stop is in flight, so the UI cannot interleave Run, Apply and Connect.</summary>
     private bool _busy;
 
+    /// <summary>The pressure rules the UI is showing and the session is using; follows the fault geometry.</summary>
+    private SafetyProfile _profile = SafetyProfile.OneD;
+
+    /// <summary>Set while a refused geometry change puts the radio buttons back, so that does not re-enter the handler.</summary>
+    private bool _revertingGeometry;
+
     public MainWindow()
     {
         StartupLog.Write("MainWindow: InitializeComponent");
@@ -74,19 +80,14 @@ public sealed partial class MainWindow : Window
         FlowBox.Value = _settings.FlowMlMin;
 
         TargetBox.Minimum = 1;
-        TargetBox.Maximum = PumpConfig.PressureCapPsi;
+        TargetBox.Maximum = SafetyProfile.OneD.MaxTargetPsi;
         TargetBox.Value = _settings.TargetPressurePsi;
         KeypadLockToggle.IsOn = _settings.LockKeypad;
 
-        // Checking a radio button populates the thickness list, which selects the saved thickness.
-        if (_settings.FaultType == "2D") Fault2DRadio.IsChecked = true;
-        else Fault1DRadio.IsChecked = true;
-
-        SafetyCaptionText.Text =
-            $"The pump varies its flow, up to the max flow, to hold the target pressure (front panel PRESS). "
-            + $"HI PR is pinned at {PumpConfig.UpperLimitPsi:F0} psi: the pump stops itself above it, and this application "
-            + $"stops it at {PumpConfig.PressureCapPsi:F0} psi too. A target close to {PumpConfig.PressureCapPsi:F0} psi leaves "
-            + "no room for overshoot.";
+        // Always start in 1D: 2D raises the pressure limits and must be chosen, and confirmed, each time.
+        // Checking the radio button populates the thickness list, which selects the saved thickness.
+        Fault1DRadio.IsChecked = true;
+        UpdateSafetyCaption();
 
         foreach (int s in PumpConfig.PlotWindowsSec) WindowCombo.Items.Add(s >= 60 ? $"{s / 60} min" : $"{s} s");
         WindowCombo.SelectedIndex = Array.IndexOf(PumpConfig.PlotWindowsSec, PumpConfig.DefaultPlotWindowSec);
@@ -156,7 +157,7 @@ public sealed partial class MainWindow : Window
                 ? new SimulatedPump()
                 : await Task.Run(() => (IPumpTransport)new SerialPumpTransport(port));
 
-            PumpSession session = await PumpSession.ConnectAsync(transport);
+            PumpSession session = await PumpSession.ConnectAsync(transport, _profile);
             session.SampleReceived += OnSample;
             session.SafetyTripped += OnSafetyTripped;
             session.LinkStateChanged += OnLinkStateChanged;
@@ -177,7 +178,7 @@ public sealed partial class MainWindow : Window
             _settings.Port = port;
             _settings.Save(UserSettings.DefaultPath);
             ClearAlert();
-            SetStatus($"Connected to {port} · HI PR pinned at {PumpConfig.UpperLimitPsi:F0} psi", StatusKind.Connected);
+            SetStatus($"Connected to {port} · {_profile.Label}: HI PR pinned at {_profile.UpperLimitPsi:F0} psi", StatusKind.Connected);
         }
         catch (Exception ex) when (IsPumpError(ex) || ex is ArgumentException)
         {
@@ -384,18 +385,19 @@ public sealed partial class MainWindow : Window
     private bool TryReadTarget(out double target)
     {
         target = TargetBox.Value;
-        if (double.IsNaN(target) || target <= 0 || target > PumpConfig.PressureCapPsi)
+        if (double.IsNaN(target) || target <= 0 || target > _profile.MaxTargetPsi)
         {
             ShowAlert(InfoBarSeverity.Warning, "Check the target pressure",
-                $"Enter a target above 0 and at most {PumpConfig.PressureCapPsi:F0} psi.");
+                $"In {_profile.Label}, enter a target above 0 and at most {_profile.MaxTargetPsi:F0} psi.");
             return false;
         }
         return true;
     }
 
+    /// <summary>Only a 1D target is remembered: 2D always starts from its own default.</summary>
     private void RememberTargetAndFlow(double target, double flow)
     {
-        _settings.TargetPressurePsi = target;
+        if (_profile == SafetyProfile.OneD) _settings.TargetPressurePsi = target;
         _settings.FlowMlMin = flow;
         _settings.Save(UserSettings.DefaultPath);
     }
@@ -413,7 +415,7 @@ public sealed partial class MainWindow : Window
     {
         SafetyBar.Title = verdict.Reason switch
         {
-            TripReason.OverPressure => $"Pump stopped: pressure reached {PumpConfig.PressureCapPsi:F0} psi",
+            TripReason.OverPressure => $"Pump stopped: pressure reached {(_session?.Profile ?? _profile).UpperLimitPsi:F0} psi",
             _ => "Pump fault",
         };
         SafetyBar.Message = verdict.Message;
@@ -594,7 +596,7 @@ public sealed partial class MainWindow : Window
         PumpPressureSettingsText.Text = session is null
             ? "Not connected."
             : $"On the pump now: PRESS {session.PressureSetPointPsi:F0} psi, the target · "
-              + $"HI PR {(s?.PressureLimitPsi ?? PumpConfig.UpperLimitPsi):F0} psi, the stop limit (pinned) · "
+              + $"HI PR {(s?.PressureLimitPsi ?? _profile.UpperLimitPsi):F0} psi, the stop limit ({_profile.Label}, pinned) · "
               + $"max flow {session.FlowLimit.ToString("F" + decimals, CultureInfo.InvariantCulture)} mL/min.";
 
         SetStateTile(session, s);
@@ -612,7 +614,7 @@ public sealed partial class MainWindow : Window
         }
 
         PressurePlot.ReferenceValue = session?.PressureSetPointPsi;
-        PressurePlot.LimitValue = session is null ? null : s?.PressureLimitPsi ?? PumpConfig.UpperLimitPsi;
+        PressurePlot.LimitValue = session is null ? null : s?.PressureLimitPsi ?? _profile.UpperLimitPsi;
         FlowPlot.ReferenceValue = session?.FlowLimit;
         PressurePlot.Refresh();
         FlowPlot.Refresh();
@@ -668,8 +670,9 @@ public sealed partial class MainWindow : Window
         SerialBox.IsEnabled = !recording;
         RnBox.IsEnabled = !recording;
         SyncNamingButton.IsEnabled = !recording;
-        Fault1DRadio.IsEnabled = !recording;
-        Fault2DRadio.IsEnabled = !recording;
+        // The geometry sets the pressure limits, so it never changes under a running pump.
+        Fault1DRadio.IsEnabled = !recording && !running && !_busy;
+        Fault2DRadio.IsEnabled = !recording && !running && !_busy;
         FaultThicknessCombo.IsEnabled = !recording && CurrentFaultType == FaultType.OneD;
     }
 
@@ -687,10 +690,107 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnFaultTypeChanged(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// The geometry decides the pressure limits (<see cref="SafetyProfile"/>). Moving to 2D raises
+    /// them, so it needs an explicit confirmation; a connected pump gets its HI PR re-pinned before
+    /// the UI follows. If either is refused, the radio buttons go back to where they were.
+    /// </summary>
+    private async void OnFaultTypeChanged(object sender, RoutedEventArgs e)
     {
-        if (FaultThicknessCombo is null) return;
+        if (FaultThicknessCombo is null || _revertingGeometry) return;
 
+        SafetyProfile wanted = SafetyProfile.For(CurrentFaultType);
+        if (wanted != _profile)
+        {
+            if (_busy || (wanted == SafetyProfile.TwoD && !await ConfirmTwoDAsync()))
+            {
+                RevertGeometry();
+                return;
+            }
+
+            if (_session is not null)
+            {
+                _busy = true;
+                UpdateControls();
+                try
+                {
+                    await _session.SetProfileAsync(wanted);
+                }
+                catch (Exception ex) when (IsPumpError(ex))
+                {
+                    ShowAlert(InfoBarSeverity.Error, $"Still in {_profile.Label}", ex.Message);
+                    RevertGeometry();
+                    return;
+                }
+                finally
+                {
+                    _busy = false;
+                    UpdateControls();
+                }
+            }
+
+            ApplyProfile(wanted);
+        }
+
+        PopulateThicknessOptions();
+    }
+
+    private async Task<bool> ConfirmTwoDAsync()
+    {
+        SafetyProfile one = SafetyProfile.OneD, two = SafetyProfile.TwoD;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "Switch to 2D (nine pistons)?",
+            Content =
+                $"This raises the pressure limits:\n\n"
+                + $"• HI PR, where the pump is stopped: {one.UpperLimitPsi:F0} → {two.UpperLimitPsi:F0} psi\n"
+                + $"• Target (PRESS): up to {two.MaxTargetPsi:F0} psi, default {two.DefaultTargetPsi:F0} psi\n\n"
+                + "Only continue if the 2D setup is connected. The application always starts in 1D.",
+            PrimaryButtonText = "Switch to 2D",
+            CloseButtonText = "Stay in 1D",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
+    private void RevertGeometry()
+    {
+        _revertingGeometry = true;
+        Fault1DRadio.IsChecked = _profile == SafetyProfile.OneD;
+        Fault2DRadio.IsChecked = _profile == SafetyProfile.TwoD;
+        _revertingGeometry = false;
+    }
+
+    /// <summary>Put the profile's limits into the UI: the target's range and default, and the caption.</summary>
+    private void ApplyProfile(SafetyProfile profile)
+    {
+        _profile = profile;
+        TargetBox.Maximum = profile.MaxTargetPsi;
+        // 2D always starts from its own default; 1D goes back to the operator's last 1D target.
+        TargetBox.Value = profile == SafetyProfile.OneD
+            ? Math.Min(_settings.TargetPressurePsi, profile.MaxTargetPsi)
+            : profile.DefaultTargetPsi;
+        UpdateSafetyCaption();
+        SetStatus($"{profile.Label}: HI PR {profile.UpperLimitPsi:F0} psi, target up to {profile.MaxTargetPsi:F0} psi",
+            _session is null ? StatusKind.Idle : StatusKind.Connected);
+    }
+
+    private void UpdateSafetyCaption()
+    {
+        SafetyProfile p = _profile;
+        SafetyCaptionText.Text =
+            $"{p.Label}: HI PR is pinned at {p.UpperLimitPsi:F0} psi. The pump stops itself above it, and this application "
+            + $"stops it there too. "
+            + (p.MaxTargetPsi > p.UpperLimitPsi
+                ? $"The target can be set up to {p.MaxTargetPsi:F0} psi, but anything above {p.UpperLimitPsi:F0} psi is never "
+                  + "reached: the pump runs at its max flow until it is stopped at HI PR."
+                : "The pump varies its flow, up to the max flow, to hold the target (front panel PRESS). "
+                  + $"A target close to {p.UpperLimitPsi:F0} psi leaves no room for overshoot.");
+    }
+
+    private void PopulateThicknessOptions()
+    {
         (string Label, double Metres)[] options = UnitConversion.ThicknessOptions(CurrentFaultType);
         FaultThicknessCombo.Items.Clear();
         foreach ((string label, _) in options) FaultThicknessCombo.Items.Add(label);

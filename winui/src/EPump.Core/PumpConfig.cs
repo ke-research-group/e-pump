@@ -7,26 +7,7 @@ namespace EPump.Core;
 public static class PumpConfig
 {
     // ---- safety ----
-
-    /// <summary>
-    /// Absolute ceiling for anything pressure-related in this application. 2800 psi is what the
-    /// lab's plumbing is rated for. The pump's upper pressure limit (front panel HI PR) is pinned
-    /// here, and the target pressure the operator sets can never be above it.
-    /// </summary>
-    public const double PressureCapPsi = 2800;
-
-    /// <summary>
-    /// HI PR, the pressure at which the pump stops itself and faults. Pinned at the cap and
-    /// never offered to the operator; the software stops the pump at the same pressure.
-    /// </summary>
-    public const double UpperLimitPsi = PressureCapPsi;
-
-    /// <summary>
-    /// The pump runs in its constant-pressure mode: it varies its flow, up to the FI maximum,
-    /// to hold the PS target (front panel PRESS). These are the defaults before the operator
-    /// has set anything.
-    /// </summary>
-    public const double DefaultTargetPressurePsi = 1000;
+    // The pressure limits depend on the fault geometry; they live in SafetyProfile, below.
 
     public const double DefaultMaxFlowMlMin = 1.0;
 
@@ -94,4 +75,32 @@ public static class PumpConfig
     public const string PressureTraceColorDark = "#4DA6E8";
     public const string FlowTraceColorDark = "#5CC85C";
     public const string LimitLineColorDark = "#FF6B5B";
+}
+
+/// <summary>
+/// The pressure rules for one fault geometry, as the lab set them.
+///
+/// The pump runs in its constant-pressure mode: it varies its flow, up to the FI maximum, to
+/// hold the PS target (front panel PRESS). HI PR (UP) is where the pump stops itself and faults;
+/// it is pinned, never offered to the operator, and the software stops the pump at the same
+/// pressure. In 2D the default target is above HI PR on purpose: the pump runs at its maximum
+/// flow and is stopped at HI PR before the target is ever reached.
+/// </summary>
+/// <param name="UpperLimitPsi">HI PR: where the pump, and this application, stop the pump.</param>
+/// <param name="MaxTargetPsi">The highest target (PRESS) the operator may set.</param>
+/// <param name="DefaultTargetPsi">The target offered when this geometry is selected.</param>
+public sealed record SafetyProfile(FaultType Geometry, double UpperLimitPsi, double MaxTargetPsi, double DefaultTargetPsi)
+{
+    /// <summary>1D, three pistons: everything capped at 2800 psi.</summary>
+    public static readonly SafetyProfile OneD = new(FaultType.OneD, 2800, 2800, 1000);
+
+    /// <summary>2D, nine pistons: the pump is stopped at 3000 psi; the target may be set up to 4500 psi.</summary>
+    public static readonly SafetyProfile TwoD = new(FaultType.TwoD, 3000, 4500, 4000);
+
+    public static SafetyProfile For(FaultType geometry) => geometry == FaultType.TwoD ? TwoD : OneD;
+
+    public string Label => Geometry.ToLabel();
+
+    /// <summary>The highest pressure this profile ever puts on the pump, for plot scales and sanity checks.</summary>
+    public double CeilingPsi => Math.Max(UpperLimitPsi, MaxTargetPsi);
 }

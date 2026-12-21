@@ -17,7 +17,7 @@ public enum TraceKind { Pressure, Flow }
 /// NI6451 application draws its channel plots, so the two windows look alike side by side.
 ///
 /// The x axis is "the last N seconds up to now", the y axis starts at zero. The pressure plot
-/// has a fixed top just above the cap, draws the target (PRESS) dashed in the trace colour and
+/// is scaled to the higher of HI PR and the target, draws the target (PRESS) dashed in the trace colour and
 /// HI PR as a red dashed line; the flow plot scales to its max flow, drawn dashed.
 /// </summary>
 public sealed partial class TrendPlot : UserControl, IDisposable
@@ -136,10 +136,18 @@ public sealed partial class TrendPlot : UserControl, IDisposable
         ds.DrawGeometry(geometry, trace, 1.6f);
     }
 
-    /// <summary>Pressure: fixed, a little above the cap. Flow: room above the larger of the set point and the data.</summary>
+    /// <summary>
+    /// Pressure: a little above the higher of HI PR and the target, so both lines are on the plot
+    /// (the 2D target can sit above HI PR). Flow: room above the larger of the set point and the data.
+    /// </summary>
     private double YMax(int n)
     {
-        if (_kind == TraceKind.Pressure) return Math.Ceiling(PumpConfig.PressureCapPsi * 1.1 / 100) * 100;
+        if (_kind == TraceKind.Pressure)
+        {
+            double top = Math.Max(LimitValue ?? SafetyProfile.OneD.UpperLimitPsi, ReferenceValue ?? 0);
+            for (int i = 0; i < n; i++) top = Math.Max(top, _v[i]);
+            return Math.Ceiling(top * 1.1 / 100) * 100;
+        }
 
         double max = ReferenceValue ?? 0;
         for (int i = 0; i < n; i++) max = Math.Max(max, _v[i]);
